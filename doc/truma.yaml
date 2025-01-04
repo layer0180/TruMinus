@@ -1,0 +1,408 @@
+#  MIT License
+#
+# Copyright (c) 2023  Dr. Magnus Christ (mc0110)
+# modified in 2024, now using the new yaml syntax
+#
+# This YAML is part of the inetbox2mqtt project and is based on the automatically generated entities.
+#
+# The library enables bidirectional interaction with the CPplus.
+# Thus, inputs can be made on the CPplus as well as on the HA.
+# This applies both to temperature changes and to switching on/off.
+#
+# Observe the associated frontend-card, which is optimally matched to it
+#
+input_boolean:
+  truma_ctrl:
+    name: "TRUMA Zentralschalter"
+  truma_button:
+    name: "TRUMA Heater State"
+  truma_water_autooff:
+    name: "TRUMA Water State"
+  
+  # Energie States
+  truma_switch:
+    name: "TRUMA State"
+  truma_fan_mode:
+    name: "TRUMA Fan high"
+
+  # Water-Temp-Level
+  truma_water_eco:
+    name: "eco"
+  truma_water_hot:
+    name: "hot"
+  truma_water_boost:
+    name: "boost"
+  truma_water_switch:
+    name: "TRUMA Water Heater"
+
+template:
+  - sensor:
+      - name: "TRUMA target temp water mode"
+        state: >
+          {% set temp = states('sensor.truma_target_temp_water')| float %}
+          {% if temp == 0 %}
+          off
+          {% elif temp == 40 %}
+          eco
+          {% elif temp == 60 %}
+          hot
+          {% else %}
+          boost
+          {% endif %}
+
+      - name: "TRUMA energy mode"
+        state: >
+          {% if (states("sensor.truma_energy_mix")=='electricity')  %}
+          {{ "elec"+((states("sensor.truma_el_power_level")|float/900.0))|round(0) |string}}
+          {% elif states("sensor.truma_energy_mix")=='mix' %}
+          {{ "mix"+((states("sensor.truma_el_power_level")|float/900.0))|round(0) |string}}
+          {% elif states("sensor.truma_energy_mix")=='gas' %}
+          {{ "gas" }}
+          {% endif %}
+
+  - binary_sensor:
+      # Sensor, wenn charger on/off
+      - name: "TRUMA Status"
+        state: >
+          {{ (states('input_boolean.truma_switch')) }}
+      # Sensor, wenn charger on/off
+      - name: "TRUMA Water Status"
+        state: >
+          {{ (states('input_boolean.truma_water_switch')) }}
+
+climate:
+  - platform: generic_thermostat
+    name: Truma
+    heater: input_boolean.truma_button
+    target_sensor: sensor.trumaraumtemp
+    min_temp: 5
+    max_temp: 28
+    ac_mode: false
+    cold_tolerance: 0.3
+    hot_tolerance: 0
+    min_cycle_duration:
+      seconds: 120
+    away_temp: 10
+    sleep_temp: 17
+    comfort_temp: 22
+    home_temp: 20
+    precision: 0.1
+
+  - platform: generic_thermostat
+    name: Truma Water
+    heater: input_boolean.truma_button
+    target_sensor: sensor.trumawassertemp
+    min_temp: 20
+    max_temp: 200
+    ac_mode: false
+    cold_tolerance: 0.3
+    hot_tolerance: 0
+    min_cycle_duration:
+      seconds: 120
+    precision: 0.1
+
+automation:
+  - alias: "TRUMA Fan"
+    id: "c21"
+    triggers:
+      - trigger: state
+        entity_id: sensor.truma_heating_mode
+        for:
+          seconds: 10
+    actions:
+      - choose:
+          - conditions:
+              condition: state
+              entity_id: sensor.truma_heating_mode
+              state: "high"
+            sequence:
+              - action: homeassistant.turn_on
+                entity_id: input_boolean.truma_fan_mode
+      - choose:
+          - conditions:
+              condition: state
+              entity_id: sensor.truma_heating_mode
+              state: "eco"
+            sequence:
+              - action: homeassistant.turn_off
+                entity_id: input_boolean.truma_fan_mode
+      - choose:
+          - conditions:
+              condition: state
+              entity_id: sensor.truma_heating_mode
+              state: "off"
+            sequence:
+              - action: homeassistant.turn_off
+                entity_id: input_boolean.truma_fan_mode
+
+  - alias: "TRUMA climate change"
+    id: "c23"
+    triggers:
+      - trigger: state
+        entity_id: climate.truma
+        attribute: temperature
+    actions:
+      - choose:
+          - conditions:
+              condition: state
+              entity_id: input_boolean.truma_ctrl
+              state: "on"
+            sequence:
+              - action: homeassistant.turn_on
+                entity_id: input_boolean.truma_switch
+              - action: mqtt.publish
+                data:
+                  topic: "truma/set/temp"
+                  payload: >
+                    {{ (state_attr('climate.truma', 'temperature'))|round() }}
+              - action: mqtt.publish
+                data:
+                  topic: "truma/set/fan"
+                  payload: "eco"
+              - action: climate.set_hvac_mode
+                entity_id: climate.truma
+                data:
+                  hvac_mode: "heat"
+
+  - alias: "TRUMA set off"
+    id: "c24"
+    triggers:
+      - trigger: state
+        entity_id: climate.truma
+        attribute: hvac_action
+        to: "off"
+      - trigger: state
+        entity_id: input_boolean.truma_ctrl
+        to: "off"
+    actions:
+      - action: climate.turn_off
+        entity_id: climate.truma
+      - action: mqtt.publish
+        data:
+          topic: "truma/set/temp"
+          payload: "0"
+      - action: mqtt.publish
+        data:
+          topic: "truma/set/fan"
+          payload: "off"
+
+  - alias: "TRUMA switch on"
+    id: "c26"
+    triggers:
+      - trigger: state
+        entity_id: climate.truma
+        attribute: hvac_action
+        from: "off"
+    actions:
+      - choose:
+          - conditions:
+              condition: state
+              entity_id: input_boolean.truma_ctrl
+              state: "on"
+            sequence:
+              - action: climate.turn_on
+                entity_id: climate.truma
+              - action: mqtt.publish
+                data:
+                  topic: "truma/set/temp"
+                  payload: >
+                    {{ (state_attr('climate.truma', 'temperature'))|round() }}
+              - action: mqtt.publish
+                data:
+                  topic: "truma/set/fan"
+                  payload: "eco"
+      - choose:
+          - conditions:
+              condition: state
+              entity_id: input_boolean.truma_ctrl
+              state: "off"
+            sequence:
+              - action: climate.set_hvac_mode
+                entity_id: climate.truma
+                data:
+                  hvac_mode: "off"
+
+  - alias: "TRUMA set fan to high"
+    id: "c27"
+    triggers:
+      trigger: state
+      entity_id: input_boolean.truma_fan_mode
+      to: "on"
+    actions:
+      - action: mqtt.publish
+        data:
+          topic: "truma/set/fan"
+          payload: "high"
+
+  - alias: "TRUMA set fan to eco"
+    id: "c28"
+    triggers:
+      trigger: state
+      entity_id: input_boolean.truma_fan_mode
+      to: "off"
+    actions:
+      - action: mqtt.publish
+        data:
+          topic: "truma/set/fan"
+          payload: "eco"
+
+  # TRUMA Water Control
+  - alias: "TRUMA water set mode"
+    id: "c30_1"
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.truma_water_eco
+        to: "on"
+      - trigger: state
+        entity_id: sensor.truma_target_temp_water_mode
+        to: "eco"
+    actions:
+      - action: homeassistant.turn_on
+        entity_id: input_boolean.truma_water_eco
+      - action: homeassistant.turn_off
+        entity_id: input_boolean.truma_water_hot
+      - action: homeassistant.turn_off
+        entity_id: input_boolean.truma_water_boost
+      - action: climate.set_temperature
+        entity_id: climate.truma_water
+        data:
+          temperature: 40
+
+  - alias: "TRUMA water set mode2"
+    id: "c30_2"
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.truma_water_hot
+        to: "on"
+      - trigger: state
+        entity_id: sensor.truma_target_temp_water_mode
+        to: "hot"
+    actions:
+      - action: homeassistant.turn_on
+        entity_id: input_boolean.truma_water_hot
+      - action: homeassistant.turn_off
+        entity_id: input_boolean.truma_water_eco
+      - action: homeassistant.turn_off
+        entity_id: input_boolean.truma_water_boost
+      - action: climate.set_temperature
+        entity_id: climate.truma_water
+        data:
+          temperature: 60
+
+  - alias: "TRUMA water set mode3"
+    id: "c30_3"
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.truma_water_boost
+        to: "on"
+      - trigger: state
+        entity_id: sensor.truma_target_temp_water_mode
+        to: "boost"
+    actions:
+      - action: homeassistant.turn_on
+        entity_id: input_boolean.truma_water_boost
+      - action: homeassistant.turn_off
+        entity_id: input_boolean.truma_water_hot
+      - action: homeassistant.turn_off
+        entity_id: input_boolean.truma_water_eco
+      - action: climate.set_temperature
+        entity_id: climate.truma_water
+        data:
+          temperature: 65
+
+  - alias: "TRUMA water set off"
+    id: "c31"
+    triggers:
+      - trigger: state
+        entity_id: climate.truma_water
+        attribute: hvac_action
+        to: "off"
+      - trigger: state
+        entity_id: input_boolean.truma_water_switch
+        to: "off"
+      - trigger: state
+        entity_id: input_boolean.truma_ctrl
+        to: "off"
+      - trigger: state
+        entity_id: sensor.truma_target_temp_water_mode
+        to: "off"
+    actions:
+      - action: climate.turn_off
+        entity_id: climate.truma_water
+      - action: homeassistant.turn_off
+        entity_id: input_boolean.truma_water_switch
+      - action: mqtt.publish
+        data:
+          topic: "truma/set/boiler"
+          payload: "off"
+
+  - alias: "TRUMA Water autoswitch off"
+    id: "c34"
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.trumawassertemp
+        above: 54
+        for: "00:10:00"
+    actions:
+      - choose:
+          conditions:
+            condition: state
+            entity_id: input_boolean.truma_water_autooff
+            state: "on"
+          sequence:
+            - action: climate.turn_off
+              entity_id: climate.truma_water
+            - action: homeassistant.turn_off
+              entity_id: input_boolean.truma_water_switch  
+            - action: notify.whatsapp
+              data:
+                message: "TRUMA-Water is warm"
+
+  - alias: "TRUMA water switch on"
+    id: "c32"
+    triggers:
+      - trigger: state
+        entity_id: climate.truma_water
+        attribute: hvac_action
+        from: "off"
+      - trigger: state
+        entity_id: binary_sensor.truma_water_status
+        from: "off"
+      - trigger: state
+        entity_id: climate.truma_water
+        attribute: temperature
+      - trigger: state
+        entity_id: sensor.truma_target_temp_water_mode
+        from: "off"
+    actions:
+      - choose:
+          conditions:
+            condition: state
+            entity_id: input_boolean.truma_ctrl
+            state: "on"
+          sequence:
+            - action: homeassistant.turn_on
+              entity_id: input_boolean.truma_water_switch
+            - action: climate.turn_on
+              entity_id: climate.truma_water
+            - action: mqtt.publish
+              data:
+                topic: "truma/set/boiler"
+                payload: >
+                  {% if states('input_boolean.truma_water_eco')=='on' %}
+                  eco
+                  {% elif states('input_boolean.truma_water_hot')=='on' %}
+                  high
+                  {% else %}
+                  boost
+                  {% endif %}
+      - choose:
+          conditions:
+            condition: state
+            entity_id: input_boolean.truma_ctrl
+            state: "off"
+          sequence:
+            - action: climate.turn_off
+              entity_id: climate.truma_water
+            - action: homeassistant.turn_off
+              entity_id: input_boolean.truma_water_switch
