@@ -1,93 +1,22 @@
-# TruMinus auf dem Cheap Yellow Display (Truma Combi Gas)
+# TruMinus on the Cheap Yellow Display (Combi Gas)
 
-Dieser Fork lässt TruMinus auf einem **Cheap Yellow Display** (ESP32-2432S028R, 2,8 Zoll, Touch) laufen. Das CYD steuert die **Truma Combi Gas** über den TIN-Bus (LIN) und zeigt alles auf einer Touch-Oberfläche an. Zusätzlich sendet es den Zustand per **Bluetooth**, damit das große Wohnmobil-Dashboard (espwomomonitoring) ihn mit anzeigen kann. Über Bluetooth lässt sich nichts schalten.
+Fork adding:
 
-WLAN, MQTT und Home Assistant funktionieren weiter wie im Original (siehe englischer Teil unten). Ohne WLAN läuft das CYD genauso, nur eben ohne MQTT.
+- **CYD target** (ESP32-2432S028R, 2.8" touch): LVGL 9 UI for heating, water, fan and status. Env `cyd`, OTA `cyd_ota`.
+- **Combi Gas support**: function ID `0x0301` for on/off and error info. The heater type is probed at startup via read-by-identifier (`B2`, `0301`/`0340`/`0310`) and shown on the info page. Frame `0x1D` is off by default (not sent by a CP plus to a Combi 6 in the [WomoLIN](https://github.com/muccc/WomoLIN) bus logs); enable with `-DCOMBIGAS_FRAME1D`. `0x0340` (older protocol, frames `0x20`–`0x22`) is detected but not implemented.
+- **BLE broadcast** of the full state (non-connectable, read-only) for [espwomomonitoring](https://github.com/layer0180/espwomomonitoring) and [womovideo](https://github.com/layer0180/womovideo). Format: [doc/ble-protokoll.md](doc/ble-protokoll.md).
 
-> **Ungetestet:** Die Ansteuerung der Combi Gas ist im Originalprojekt als „in Arbeit, nicht funktionsfähig“ markiert. Diese Firmware wurde nur gebaut, noch nicht an einer Combi geprüft. Erste Inbetriebnahme bitte unter Aufsicht, siehe „Erste Inbetriebnahme“.
-
-> **CP classic:** Die Firmware ersetzt ein CP-plus-Bedienteil und spricht über den TIN-Bus mit der Combi. Combi-Heizungen mit dem Drehknopf-Bedienteil **CP classic** werden analog gesteuert. Ob deine Combi überhaupt einen TIN-Bus-Anschluss hat, musst du vorher prüfen, siehe „Voraussetzung“.
-
-### Oberfläche
+> Combi Gas control is untested on real hardware. Requires a TIN-bus port on the Combi and no other master (CP plus, iNet box) on the bus.
 
 | | |
 |---|---|
-| ![Heizung](vorschau/1_heizung.png) | ![Wasser](vorschau/2_wasser.png) |
-| ![Lüfter](vorschau/7_lueften.png) | ![Info mit Störung](vorschau/8_stoerung.png) |
+| ![heating](vorschau/1_heizung.png) | ![info](vorschau/8_stoerung.png) |
 
-- **Heizung:** Raumtemperatur, Wunschtemperatur mit − und +, Heizung ein/aus. „Brenner heizt“ erscheint, solange die Combi Wärme anfordert.
-- **Wasser:** Wassertemperatur und Boiler Aus / Eco 40 °C / Heiß 60 °C / Boost. Boost läuft höchstens 40 Minuten und schaltet dann auf Heiß.
-- **Lüfter:** Beim Heizen Eco oder Hoch. Ohne Heizung Lüften in den Stufen 1 bis 10.
-- **Info:** Betriebszustand, Bordspannung, Fenster, Frostschutz, WLAN, MQTT, Bluetooth. Bei einer Störung erscheint „Zurücksetzen“.
-- Oben rechts steht der Verbindungsstatus: grün „Verbunden“, rot „Keine Verbindung“ oder „Störung“.
-- Nach 2 Minuten ohne Berührung wird das Display dunkler, nach 10 Minuten geht es aus. Antippen weckt es, dieser erste Tipp löst nichts aus. Bei einer neuen Störung geht es von selbst an. Die Zeiten stehen in `src/cyd.hpp`.
-- Die Wunschtemperatur bleibt nach einem Stromausfall erhalten. Heizung, Boiler und Lüfter starten aus Sicherheitsgründen immer ausgeschaltet.
-- Tippt man bei ausgeschalteter Heizung auf − oder +, ändert sich nur die Wunschtemperatur. Den Brenner schaltet nur der Knopf „Heizung“ ein.
+**Wiring (CYD CN1):** IO27 → transceiver RX, IO22 ← transceiver TX, GND, 3.3 V. Bridge LIN and INH (master). Transceiver as in [inetbox.py](https://github.com/danielfett/inetbox.py).
 
-### Voraussetzung: TIN-Bus an der Combi
+**Build:** create `include/wifi_config.h` (see `src/main.cpp`, empty strings disable Wi-Fi), then `pio run -e cyd -t upload`. Other panel variant: replace `-DILI9341_2_DRIVER=1` with `-DST7789_DRIVER=1`; touch calibration in `src/cyd.cpp`. Tests: `pio test -e pc`. UI preview: `python tools/vorschau.py`.
 
-Die Combi braucht einen TIN-Bus-Anschluss (Westernbuchse, wie für das CP plus). Das CP classic ist ein analoges Bedienteil. Ob die Elektronik deiner Combi zusätzlich einen TIN-Bus hat, hängt vom Modell und Baujahr ab. Truma rüstet bei älteren Combi das CP plus nach, das läuft aber über den Truma-Service. Prüfe daher vor dem Kauf weiterer Teile:
-
-1. Hat die Elektronik der Combi eine Buchse mit der Aufschrift **TIN-Bus**?
-2. Wenn ja: Steckt dort etwas? Ein CP plus oder eine iNet-Box dürfen nicht gleichzeitig angeschlossen sein, denn es darf nur einen Master auf dem Bus geben.
-3. Wenn nein: Ohne TIN-Bus kann diese Firmware die Combi nicht steuern. Dann bitte beim Truma-Service nach der Umrüstung auf CP plus fragen.
-
-### Anschluss
-
-Der LIN-Transceiver kommt an den Stecker **CN1** des CYD (die anderen freien Pins belegt das Display):
-
-| CN1 | Transceiver |
-|---|---|
-| GND | GND |
-| IO27 | RX des Transceivers (TX des ESP32) |
-| IO22 | TX des Transceivers (RX des ESP32) |
-| 3.3V | Logikversorgung, falls der Transceiver eine braucht |
-
-Den Transceiver selbst verdrahtest du wie im Abschnitt „Hardware requirements“ von [inetbox.py](https://github.com/danielfett/inetbox.py) beschrieben. LIN und INH am Transceiver brücken, weil das CYD Master ist (siehe unten „connection to the combi“). Das CYD bekommt 5 V über USB, zum Beispiel von einem 12-V-USB-Adapter.
-
-Die RGB-LED auf der Rückseite blinkt wie im Original (siehe „led“): grün = alles in Ordnung, rot blinkend = Fehler.
-
-### Firmware aufspielen
-
-1. In VS Code mit PlatformIO diesen Ordner öffnen.
-2. `include/wifi_config.h` anlegen, Inhalt siehe Kommentar oben in `src/main.cpp`. Ohne WLAN die Werte einfach leer lassen (`""`).
-3. CYD per USB anschließen und `pio run -e cyd -t upload` ausführen oder unten auf den Pfeil (Upload) klicken.
-4. Später geht es auch über WLAN: `pio run -e cyd_ota -t upload`.
-
-Zeigt das Display falsche Farben oder bleibt es weiß, hast du eine andere Display-Variante (meist die mit zwei USB-Buchsen). Dann in `platformio.ini` `-DILI9341_2_DRIVER=1` durch `-DST7789_DRIVER=1` ersetzen. Trifft der Touch nicht, die Werte `TOUCH_X_MIN` bis `TOUCH_Y_MAX` in `src/cyd.cpp` anpassen.
-
-### Erste Inbetriebnahme
-
-1. Seriellen Monitor öffnen (`pio device monitor`, 115200 Baud) und mitlesen.
-2. Auf der Seite **Info** zeigt die erste Zeile, welche Heizung am Bus antwortet. Dazu fragt das CYD wie ein CP plus die Gerätekennungen ab (`heater found, function id …` im Log):
-   - **Combi Gas** (`0301`) oder **Combi D** (`0310`): Ein/Aus und Fehlerabfrage benutzen automatisch diese Kennung.
-   - **Combi (alt)** mit „Protokoll fehlt“ (`0340`): Die Heizung spricht ein älteres Protokoll (Frames `0x20` bis `0x22`), das diese Firmware noch nicht kann.
-   - Bleibt es bei „sucht…“, antwortet am Bus keine Heizung: Verkabelung prüfen, oder deine Combi hat keinen TIN-Bus.
-3. Oben rechts muss nach ein paar Sekunden „Verbunden“ stehen und im Log `read frame 16 ok`. Steht dort „Keine Verbindung“, kommen keine Daten von der Combi: Verkabelung und TIN-Bus prüfen.
-4. Zuerst nur den Boiler auf Eco stellen und beobachten, ob die Combi reagiert. Erst dann die Heizung testen.
-5. Reagiert die Combi falsch oder gar nicht, sofort am CYD alles ausschalten und das Log aufheben.
-
-Die Kennungen und Frames für die Combi Gas stammen aus Busmitschnitten eines CP plus mit einer Combi 6 (Projekt [WomoLIN](https://github.com/muccc/WomoLIN), Ordner `Trumalogs`). Darin sendet der CP plus den Frame `0x1D` nicht, deshalb ist er hier abgeschaltet. Wer ihn trotzdem probieren will, ergänzt in `platformio.ini` `-DCOMBIGAS_FRAME1D`.
-
-### Bluetooth und Wohnmobil-Dashboard
-
-Das CYD sendet etwa zweimal pro Sekunde ein Bluetooth-Advertisement mit allen Werten. Aufbau und Beispiel stehen in [doc/ble-protokoll.md](doc/ble-protokoll.md). Den fertigen Code zum Zerlegen gibt es in `lib/trumable/src/truma_ble.h` und `truma_ble.cpp`. Für das Dashboard lassen sich beide Dateien unverändert übernehmen.
-
-### Für Entwickler
-
-| Befehl | Zweck |
-|---|---|
-| `pio run -e cyd` | Firmware bauen |
-| `pio test -e pc` | Tests des Bluetooth-Formats am PC |
-| `python tools/vorschau.py` | Oberfläche als Bilder in `vorschau/` rendern |
-| `sh tools/schriften_erzeugen.sh` | Schriften neu erzeugen (braucht Node.js) |
-
-- `lib/trumable`: Bluetooth-Format, läuft auf ESP32 und PC.
-- `lib/anzeige`: Oberfläche (LVGL 9), läuft auf ESP32 und PC.
-- `src/cyd.cpp`: Display, Touch und Helligkeit. Die Oberfläche läuft in einer eigenen Aufgabe auf Kern 0.
-- `src/ble_sender.cpp`: Bluetooth-Sender (NimBLE).
-- `src/zustand.cpp`: Austausch zwischen LIN-Schleife, Anzeige und Bluetooth. Bedienungen am Display laufen als Befehle durch dieselbe Stelle wie MQTT und Weboberfläche.
-- Schrift: Barlow (SIL OFL, `tools/schriften/OFL.txt`), Symbole: Font Awesome 5 Free.
+**Code:** `lib/anzeige` (UI), `lib/trumable` (BLE format), `src/cyd.cpp` (display/touch, UI task on core 0), `src/ble_sender.cpp` (NimBLE), `src/zustand.cpp` (shared state; UI commands go through the same path as MQTT).
 
 ---
 
