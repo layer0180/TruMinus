@@ -53,8 +53,18 @@
 #define TX_PIN 6
 #define RX_PIN 7
 #endif
+#ifdef CYD
+//Cheap Yellow Display (ESP32-2432S028), RGB led, each color is on when the output is LOW
+//red=4, green=16, blue=17
+#define RED_LED 4
+#define LED 16
+#define LED_ON LOW
+#define LED_OFF HIGH
+#define TX_PIN 19
+#define RX_PIN 18
+#endif
 #ifndef TX_PIN
-#error Please define GOOUUUC3, C3SUPERMINI, WROOM32 or your custom LED/TX_PIN/RX_PIN
+#error Please define GOOUUUC3, C3SUPERMINI, WROOM32, CYD or your custom LED/TX_PIN/RX_PIN
 //#include <stop>
 #endif
 
