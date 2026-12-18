@@ -19,7 +19,11 @@ inline AsyncWebSocket ws("/ws");
 
 //mqtt autodiscovery parameters
 #define HA_DEVICE_ID "truma_boiler_01"
+#ifdef COMBIGAS
+#define HA_DEVICE_NAME "Combi Gas"
+#else
 #define HA_DEVICE_NAME "Combi D"
+#endif
 #define HA_DEVICE_MODEL "Combi Heater"
 #define HA_DEVICE_MANUFACTURER "Truma"
 #define HA_DISCOVERY_TOPIC "homeassistant/"

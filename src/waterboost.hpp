@@ -43,4 +43,6 @@ class TWaterBoost {
     void Start(bool CurrentWaterRequest);
     void Stop();
     bool Active(bool CurrentWaterRequest);
+    //remaining minutes of an active waterboost, 0 if it's not active
+    int getRemaining() { return fremaining; };
 };

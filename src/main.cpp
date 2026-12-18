@@ -19,7 +19,16 @@
 #include "webserver.hpp"
 #endif
 #include <ArduinoOTA.h>
+#include <LittleFS.h>
 #include <esp_task_wdt.h>
+#include <Preferences.h>
+#include "zustand.hpp"
+#ifdef CYD_DISPLAY
+#include "cyd.hpp"
+#endif
+#ifdef BLE_BROADCAST
+#include "ble_sender.hpp"
+#endif
 
 //adapt these to your board
 //either use one of the presets or define
@@ -54,14 +63,15 @@
 #define RX_PIN 7
 #endif
 #ifdef CYD
-//Cheap Yellow Display (ESP32-2432S028), RGB led, each color is on when the output is LOW
+//Cheap Yellow Display (ESP32-2432S028R), RGB led, each color is on when the output is LOW
 //red=4, green=16, blue=17
 #define RED_LED 4
 #define LED 16
 #define LED_ON LOW
 #define LED_OFF HIGH
-#define TX_PIN 19
-#define RX_PIN 18
+//the only free pins are on the connector CN1 (GND, IO22, IO27, 3.3V)
+#define TX_PIN 27
+#define RX_PIN 22
 #endif
 #ifndef TX_PIN
 #error Please define GOOUUUC3, C3SUPERMINI, WROOM32, CYD or your custom LED/TX_PIN/RX_PIN
@@ -76,8 +86,14 @@ TWaterBoost *WaterBoost;
 
 #ifdef COMBIGAS
 #define FRAMES_TO_READ 1
+//frame 0x1d (control elements) is not sent by the cp plus to a combi 6 gas
+//(WomoLIN bus logs), so it's only sent on request (-DCOMBIGAS_FRAME1D)
+#ifdef COMBIGAS_FRAME1D
 #define FRAMES_TO_WRITE 7
-#define MASTER_FRAMES 1
+#else
+#define FRAMES_TO_WRITE 6
+#endif
+#define MASTER_FRAMES 3
 #else
 #define FRAMES_TO_READ 5
 #define FRAMES_TO_WRITE 6
@@ -96,7 +112,7 @@ TFrameSetTemp *WaterSetpointFrame;
 TFrameEnergySelect *EnergySelect;
 TFrameSetPowerLimit *SetPowerLimit;
 TFrameSetFan *FanFrame;
-#ifdef COMBIGAS
+#ifdef COMBIGAS_FRAME1D
 TFrameSetControlElements *ControlElementsFrame;
 #endif
 //the setpoints
@@ -114,6 +130,8 @@ TMasterFrame * master_frames[MASTER_FRAMES];
 //the remaininig one will be directly allocated in master_frames
 TOnOff *onOff;
 TGetErrorInfo *getErrorInfo;
+//heater detection (only with COMBIGAS, otherwise nullptr)
+TProductId *productId = nullptr;
 
 //only one master frame is sent for each bus cycle, keep track of the next one
 int current_master_frame=-1;
@@ -149,6 +167,10 @@ TPubBool PublishHeartBeat("/heartbeat");
 
 //start an error reset
 void HandleCommandReset();
+//checks a setting from mqtt/websocket/display
+void handleSetting(const String& topic, const String& payload, boolean local);
+//stores the state for the display and the bluetooth broadcast
+void ZustandMelden();
 //led in a separate task
 void LedLoop(void * pvParameters);
 
@@ -168,9 +190,15 @@ bool wifiok=false;
 bool trumaok=false;
 bool mqttok=false;
 
+//the room setpoint is kept in flash, so it survives a power cut
+Preferences prefs;
+double savedRoomSetpoint;
+unsigned long roomSetpointChanged=0;
+
 //---------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
+  ZustandStart();
  
   LinBus.baud=9600;
   LinBus.txPin=TX_PIN;
@@ -208,21 +236,28 @@ void setup() {
   frames_to_write[3] = EnergySelect;
   frames_to_write[4] = SetPowerLimit;
   frames_to_write[5] = FanFrame;
-  #ifdef COMBIGAS
+  #ifdef COMBIGAS_FRAME1D
   ControlElementsFrame = new TFrameSetControlElements(0x1D);
   frames_to_write[6] = ControlElementsFrame;
   #endif
 
   //master frames
-  onOff = new TOnOff();
   #ifdef COMBIGAS
   /* to enable diagnostic framess
     new TAssignFrameRanges(0x0b, {0x33, 0x34, 0x35, 0x36});
     new TAssignFrameRanges(0x0f, {0x37, 0x38, 0x39, 0x3a});
     new TAssignFrameRanges(0x13, {0x3b, 0xff, 0xff, 0xff})
   */
+  //the combi gas has its own function id (0x0301 instead of 0x0310 of the combi D),
+  //the detection switches to the id of the heater that really answers
+  onOff = new TOnOff(TRUMA_FN_COMBI_GAS);
+  getErrorInfo = new TGetErrorInfo(TRUMA_FN_COMBI_GAS);
+  productId = new TProductId({TRUMA_FN_COMBI_GAS, TRUMA_FN_COMBI_ALT, TRUMA_FN_COMBI_D});
   master_frames[0] = onOff;
+  master_frames[1] = getErrorInfo;
+  master_frames[2] = productId;
   #else
+  onOff = new TOnOff();
   master_frames[0] = new TAssignFrameRanges(0x09, {0x3b, 0x3a, 0x39, 0x38});
   master_frames[1] = new TAssignFrameRanges(0x0d, {0x37, 0x36, 0x35, 0x34});
   master_frames[2] = new TAssignFrameRanges(0x11, {0x33, 0x32, 0xff, 0xff});
@@ -246,6 +281,11 @@ void setup() {
   MqttSetpoint[3] = WaterSetpoint;
   MqttSetpoint[4] = FanMode;
 
+  //last room setpoint (heating, boiler and fan always start off)
+  prefs.begin("truminus", false);
+  savedRoomSetpoint = prefs.getFloat("temp", 20.0);
+  RoomSetpoint->setValue(savedRoomSetpoint, false);
+
   //waterboost
   WaterBoost = new TWaterBoost(WaterSetpoint,"high","/waterboost");
 
@@ -253,9 +293,14 @@ void setup() {
   PublishReset.setADComponent(CKBinary_sensor)->setADName("Resetting")->setADIcon("mdi:sync")->setADDevice_class("connectivity");
   PublishLinOk.setADComponent(CKBinary_sensor)->setADName("LIN bus status")->setADIcon("mdi:serial-port")->setADDevice_class("connectivity");
 
-  //starts the wifi (loop will check if it's connected)
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WLAN_SSID, WLAN_PASS);
+  //starts the wifi (loop will check if it's connected), with an empty ssid it stays off
+  if (strlen(WLAN_SSID)>0) {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WLAN_SSID, WLAN_PASS);
+  } else {
+    WiFi.mode(WIFI_OFF);
+    Serial.println("no wifi configured");
+  }
   lastwifi=millis();
 
   //starts the mqtt connection to the broker
@@ -305,6 +350,12 @@ void setup() {
         else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
         else if (error == OTA_END_ERROR) Serial.println("End Failed");
       });
+  #ifdef CYD_DISPLAY
+  CydStart();
+  #endif
+  #ifdef BLE_BROADCAST
+  BleStart();
+  #endif
   esp_task_wdt_init(10,true);
 }
 
@@ -319,21 +370,25 @@ void AssignFrameRanges(boolean on) {
 
 // When performing a reset only enable the onOff master frame
 void EnableOnlyOnOff(boolean on) {
-#ifndef COMBIGAS
   for (int i=0; i<MASTER_FRAMES; i++) {
     master_frames[i]->setEnabled(!on);
   }
   if (on) {
     onOff->setEnabled(true);
   }
-#endif
 }
 
 // finds the next enabled master frame
 void NextMasterFrame() {
-#ifdef COMBIGAS
-  current_master_frame = 0;
-#else
+  //once the heater is known, use its function id and stop asking
+  if (productId && productId->getFound()!=0) {
+    uint16_t function = productId->getFound();
+    if (function==TRUMA_FN_COMBI_GAS || function==TRUMA_FN_COMBI_D) {
+      onOff->setFunction(function);
+      getErrorInfo->setFunction(function);
+    }
+    productId->setEnabled(false);
+  }
   current_master_frame++;
   if (current_master_frame>=MASTER_FRAMES) {
     current_master_frame=0;
@@ -351,11 +406,13 @@ void NextMasterFrame() {
   }
   //no master frame enabled
   current_master_frame=-1;
-#endif
 }
 
 //checks and restart the wifi connection
 void CheckWifi() {
+  if (strlen(WLAN_SSID)==0) {
+    return;
+  }
   // check wifi connectivity
   if (WiFi.status()==WL_CONNECTED) {
     if (!wifiok) {
@@ -394,6 +451,31 @@ void loop() {
   CheckWifi();
   if (wifiok) {
     ArduinoOTA.handle();
+  }
+
+  //commands from the display, handled like local websocket messages
+  String thema, wert;
+  while (BefehlHolen(thema, wert)) {
+    handleSetting(BaseTopicSet+"/"+thema, wert, true);
+  }
+  #ifdef CYD_DISPLAY
+  //keep the combi awake while somebody may be looking at the display, so the values are fresh
+  if (CydWach()) {
+    forceon=true;
+  }
+  #endif
+
+  //save the room setpoint once it's stable for 10 seconds (spares the flash)
+  if (RoomSetpoint->getFloatValue()!=savedRoomSetpoint) {
+    if (roomSetpointChanged==0) {
+      roomSetpointChanged=millis();
+    } else if (millis()-roomSetpointChanged>10000) {
+      savedRoomSetpoint=RoomSetpoint->getFloatValue();
+      prefs.putFloat("temp", savedRoomSetpoint);
+      roomSetpointChanged=0;
+    }
+  } else {
+    roomSetpointChanged=0;
   }
 
   byte PumpOrFan;
@@ -457,6 +539,23 @@ void loop() {
   RoomSetpointFrame->setTemperature(LocSetPointTemp);
   WaterSetpointFrame->setTemperature(LocWaterSetpoint);
   FanFrame->setPumpOrFan(PumpOrFan);
+  #ifdef COMBIGAS_FRAME1D
+  //control elements of the combi gas (frame 0x1d), like the cp plus sends them.
+  //NOT verified with a real combi gas: the meaning of the modes comes from the
+  //frame description (summer = only water, winter = room heating + water at 10/40/60 ºC)
+  {
+    boolean heat = LocSetPointTemp > 0.0;
+    TSummerWinterMode mode;
+    if (heat) {
+      mode = LocWaterSetpoint >= 55.0 ? SWWinter60 : (LocWaterSetpoint >= 40.0 ? SWWinter40 : SWWinter10);
+    } else {
+      mode = LocWaterSetpoint >= 55.0 ? SWSummer60 : SWSummer40;
+    }
+    ControlElementsFrame->SetSummerWinterMode(mode);
+    ControlElementsFrame->SetElectroGasMix(GMGas);
+    ControlElementsFrame->SetTempSetpoint(heat ? (uint16_t)((LocSetPointTemp + 273.0) * 10) : 0);
+  }
+  #endif
 
   //truma reset requested, turn off and wait
   if (truma_reset) {
@@ -562,6 +661,8 @@ void loop() {
   PublishLinOk.setValue(trumaok);
   //and the heartbeat
   PublishHeartBeat.setValue(true);
+  //display and bluetooth
+  ZustandMelden();
 
  /*
   Serial.print(ESP.getFreeHeap());
@@ -616,6 +717,58 @@ void loop() {
   #ifdef WEBSERVER
   ws.cleanupClients();
   #endif
+}
+
+//valid range of a temperature from the combi, NAN otherwise
+static float GueltigeTemp(uint16_t raw, double min, double max) {
+  double t = RawKelvinToTemp(raw);
+  if (raw==0xffff || t<min || t>max) return NAN;
+  return t;
+}
+
+void ZustandMelden() {
+  TrumaZustand z;
+  memset(&z, 0, sizeof(z));
+  frame16Data f = Frame16->getRawData();
+  boolean ok = trumaok;
+  z.linOk = ok;
+  z.resetLaeuft = truma_reset;
+  z.heizungAn = HeatingOn->getIntValue()!=0;
+  z.raumSoll = RoomSetpoint->getFloatValue();
+  String boiler = WaterSetpoint->getStringValue();
+  z.boiler = boiler=="eco" ? BOILER_ECO : boiler=="high" ? BOILER_HEISS : boiler=="boost" ? BOILER_BOOST : BOILER_AUS;
+  z.luefter = FanMode->getIntValue();
+  z.raumTemp = ok ? GueltigeTemp(le16toh(f.RoomTemperature), -50.0, 80.0) : NAN;
+  z.wasserTemp = ok ? GueltigeTemp(le16toh(f.WaterTemperature), -50.0, 100.0) : NAN;
+  double volt = RawToVoltage(le16toh(f.BatteryVoltage));
+  z.spannung = (ok && volt>5.0 && volt<20.0) ? volt : NAN;
+  z.brennerRaum = ok && f.RoomDemand;
+  z.brennerWasser = ok && f.WaterDemand;
+  z.stoerung = ok && f.Error;
+  z.fensterZu = f.Window;
+  z.frostschutzOk = f.Antifreeze;
+  z.netz230 = f.Supply220;
+  if (getErrorInfo->getDataOk()) {
+    z.fehlerKlasse = getErrorInfo->getErrorClass();
+    z.fehlerCode = getErrorInfo->getErrorCode();
+  }
+  int boost = WaterBoost->getRemaining();
+  z.boostMin = boost<0 ? 0 : boost>255 ? 255 : boost;
+  z.betrieb = onOff->getDataOk() ? onOff->getCurrentState() : BETRIEB_UNBEKANNT;
+
+  TVerbindungen v;
+  memset(&v, 0, sizeof(v));
+  v.wlan = wifiok;
+  v.mqtt = mqttok;
+  v.heizung = productId ? productId->getFound() : HEIZUNG_UNBEKANNT;
+  #ifdef BLE_BROADCAST
+  v.bluetooth = BleAktiv();
+  BleAktualisieren(z);
+  #endif
+  if (wifiok) {
+    strlcpy(v.ip, WiFi.localIP().toString().c_str(), sizeof(v.ip));
+  }
+  ZustandSetzen(z, v);
 }
 
 /* mqtt handling */

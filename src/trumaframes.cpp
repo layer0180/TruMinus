@@ -569,10 +569,10 @@ bool TOnOff::CheckReply()
     return true;
 }
 
-TOnOff::TOnOff():TMasterFrame(0x01, 0x04, 0xb8)
+TOnOff::TOnOff(uint16_t function):TMasterFrame(0x01, 0x04, 0xb8)
 {
-    fdata[3]=0x10;
-    fdata[4]=0x03;
+    fon=false;
+    setFunction(function);
     fpublishers.push_back(new TMqttPublisherBase("/requested_state"));
     fpublishers.back()->setADComponent(CKSensor)
       ->setADName("Requested state")
@@ -598,7 +598,24 @@ void TOnOff::SetOn(bool on)
     }
 }
 
-TGetErrorInfo::TGetErrorInfo():TMasterFrame(0x01, 0x06, 0xb2)
+void TOnOff::setFunction(uint16_t function)
+{
+    fdata[3]=function & 0xff;
+    fdata[4]=function >> 8;
+    if (function==TRUMA_FN_COMBI_D) {
+        //01 04 b8 10 03 on ff ff
+        fdata[1]=0x04;
+        fdata[6]=0xff;
+        fdata[7]=0xff;
+    } else {
+        //01 06 b8 01 03 on 00 00 (cp plus with a combi 6 gas, WomoLIN logs)
+        fdata[1]=0x06;
+        fdata[6]=0x00;
+        fdata[7]=0x00;
+    }
+}
+
+TGetErrorInfo::TGetErrorInfo(uint16_t function):TMasterFrame(0x01, 0x06, 0xb2)
 {
     ferrorClass=0;
     ferrorCode=0;
@@ -606,8 +623,7 @@ TGetErrorInfo::TGetErrorInfo():TMasterFrame(0x01, 0x06, 0xb2)
     fdata[3]=0x23;
     fdata[4]=0x17;
     fdata[5]=0x46;
-    fdata[6]=0x10;
-    fdata[7]=0x03;
+    setFunction(function);
     fpublishers.push_back(new TMqttPublisherBase("/err_class"));
     fpublishers.back()->setADComponent(CKSensor)
       ->setADName("Error class")
@@ -638,6 +654,65 @@ bool TGetErrorInfo::CheckReply()
     */
     fpublishers[0]->setValue(ferrorClass);
     fpublishers[1]->setValue(ferrorCode);
-    fpublishers[2]->setValue(ferrorShort); 
+    fpublishers[2]->setValue(ferrorShort);
     return true;
+}
+
+void TGetErrorInfo::setFunction(uint16_t function)
+{
+    fdata[6]=function & 0xff;
+    fdata[7]=function >> 8;
+}
+
+TProductId::TProductId(std::vector<uint16_t> candidates):TMasterFrame(0x7f, 0x06, 0xb2)
+{
+    fcandidates=candidates;
+    findex=0;
+    ffound=0;
+    prepare();
+    fpublishers.push_back(new TMqttPublisherBase("/heater_id"));
+    fpublishers.back()->setADComponent(CKSensor)
+      ->setADName("Heater id")
+      ->setADIcon("mdi:identifier")
+      ->setADEntity_category("diagnostic")
+      ->setADValue_template("{% set mapper = {0:\"searching\", 784:\"combi D\", 769:\"combi gas\", 832:\"combi gas (old protocol)\"} %}{{ mapper.get(value | int, \"unknown\") }} ({{ value }})");
+}
+
+void TProductId::prepare()
+{
+    uint16_t function=fcandidates[findex];
+    //7f 06 b2 00 17 46 fn_lo fn_hi
+    fdata[3]=0x00;
+    fdata[4]=0x17;
+    fdata[5]=0x46;
+    fdata[6]=function & 0xff;
+    fdata[7]=function >> 8;
+}
+
+bool TProductId::CheckReply()
+{
+    //nad 06 f2 17 46 fn_lo fn_hi variant
+    if (!TMasterFrame::CheckReply() || freply[3]!=0x17 || freply[4]!=0x46
+        || freply[5]!=fdata[6] || freply[6]!=fdata[7]) {
+        return false;
+    }
+    if (ffound==0) {
+        ffound=fcandidates[findex];
+        Serial.printf("heater found, function id %04x\n", ffound);
+    }
+    fpublishers[0]->setValue(ffound);
+    return true;
+}
+
+void TProductId::setReadResult(boolean ok)
+{
+    TMasterFrame::setReadResult(ok);
+    //no answer: try the next candidate
+    if (!ok && ffound==0) {
+        findex++;
+        if (findex>=fcandidates.size()) {
+            findex=0;
+        }
+        prepare();
+    }
 }

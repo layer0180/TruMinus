@@ -36,6 +36,7 @@ struct frame16Data
     uint16_t WaterTemperature;
     uint16_t BatteryVoltage;
 };
+static_assert(sizeof(frame16Data)==8, "frame 16 must be 8 bytes");
 
 struct frame34Data
 {
@@ -446,6 +447,8 @@ class TFrame16: public TFrameBase {
       //for the  
       bool getWaterDemand() { return FWaterDemand;};
       double getWaterTemp() { return FWaterTemp;}; 
+      //raw content of the last frame received (for the display and the bluetooth broadcast)
+      frame16Data getRawData() { frame16Data d; memcpy(&d, fdata, sizeof(d)); return d; };
 };
 
 class TFrame34: public TFrameBase {
@@ -567,6 +570,12 @@ class TAssignFrameRanges: public TMasterFrame {
     TAssignFrameRanges(uint8_t startindex, std::array<uint8_t,4> frames);
 };
 
+// LIN function id of the heaters (supplier id 0x4617), the cp plus asks for all of them
+// with "read by identifier 0" (see the WomoLIN bus logs)
+#define TRUMA_FN_COMBI_D   0x0310 // combi D (diesel)
+#define TRUMA_FN_COMBI_GAS 0x0301 // combi 4/6 gas
+#define TRUMA_FN_COMBI_ALT 0x0340 // older combi gas with frames 0x20..0x22, not supported
+
 // frame to turn on/off and get the current state
 class TOnOff: public TMasterFrame {
   private:
@@ -574,9 +583,11 @@ class TOnOff: public TMasterFrame {
     uint8_t frequestedstate;
     uint8_t fcurrentstate;
   protected:
-    virtual bool CheckReply() override;  
+    virtual bool CheckReply() override;
   public:
-    TOnOff();  
+    TOnOff(uint16_t function=TRUMA_FN_COMBI_D);
+    //the combi D gets "b8 10 03 on", the cp plus sends "b8 01 03 on 00 00" to the combi gas
+    void setFunction(uint16_t function);
     void SetOn(bool on);
     boolean GetOn() { return fon;};
     uint8_t getRequestedState() { return frequestedstate;};
@@ -592,8 +603,26 @@ class TGetErrorInfo: public TMasterFrame {
   protected:
     virtual bool CheckReply() override;
   public:
-    TGetErrorInfo();
+    TGetErrorInfo(uint16_t function=TRUMA_FN_COMBI_D);
+    void setFunction(uint16_t function);
     uint8_t getErrorClass() { return ferrorClass;};
     uint8_t getErrorCode() { return ferrorCode;};
     uint8_t getErrorShorw() { return ferrorShort;};
+};
+
+// finds out which heater is on the bus: "read by identifier 0" (product id) to the
+// wildcard nad 0x7f, one candidate function id after the other until one answers
+class TProductId: public TMasterFrame {
+  private:
+    std::vector<uint16_t> fcandidates;
+    size_t findex;
+    uint16_t ffound;
+    void prepare();
+  protected:
+    virtual bool CheckReply() override;
+  public:
+    TProductId(std::vector<uint16_t> candidates);
+    virtual void setReadResult(boolean ok) override;
+    //function id of the heater that answered, 0 while searching
+    uint16_t getFound() { return ffound;};
 };
