@@ -28,7 +28,8 @@ static TFT_eSPI tft;
 static SPIClass touchSpi(VSPI);
 static XPT2046_Touchscreen touch(TOUCH_CS, TOUCH_IRQ);
 //one tenth of the screen, double buffered is not worth the ram here
-static uint8_t puffer[BREITE * 24 * 2];
+//lvgl needs the buffer 4 byte aligned, otherwise it stops with an assert
+alignas(4) static uint8_t puffer[BREITE * 24 * 2];
 
 static volatile uint8_t helligkeit = HELL;
 //a touch on a dark screen only wakes it up, ignore it until it's released
